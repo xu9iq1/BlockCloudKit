@@ -1,0 +1,37 @@
+name: Build BlockCloudKit dylib
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 iOS dylib
+        run: |
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -miphoneos-version-min=14.0 \
+            -framework Foundation \
+            -install_name @rpath/BlockCloudKit.dylib \
+            -o BlockCloudKit.dylib \
+            BlockCloudKit.m
+
+      - name: Ad-hoc sign and verify
+        run: |
+          codesign --force --sign - BlockCloudKit.dylib
+          lipo -info BlockCloudKit.dylib
+          otool -L BlockCloudKit.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BlockCloudKit-dylib
+          path: BlockCloudKit.dylib
