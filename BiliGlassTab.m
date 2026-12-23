@@ -13,6 +13,7 @@
        viewControllerProvider:(UIViewController * _Nullable (^)(void))viewControllerProvider;
 @property (nonatomic, copy, readonly) NSString *identifier;
 @property (nonatomic, strong, nullable) UIImage *image;
+@property (nonatomic, strong, readonly) UIViewController *viewController API_AVAILABLE(ios(18.0));
 @end
 
 @interface UISearchTab : UITab
@@ -43,6 +44,8 @@ static char kInitialHomeSelectionVerificationScheduledKey;
 static char kIsInjectedMsgRootKey;
 static char kForceShowTabBarKey;
 static char kGlassEffectUpdatedKey;
+static char kHomeVCKey;
+static char kDynamicVCKey;
 
 static UIImage *gCapturedEnvelopeImage;
 static UIImage *gMsgUnselectedIcon = nil;
@@ -52,6 +55,8 @@ static UIImage *gSearchSelectedIcon = nil;
 static UITabBarController *gMainTabBarController;
 static UIUserInterfaceStyle gLastAppliedStyle = UIUserInterfaceStyleUnspecified;
 static NSTimeInterval gLastMsgRouteTriggerTime = 0;
+static BOOL gDidSelectItemFiredForCurrentTap = NO;
+static BOOL gIsReplayingDidSelectItem = NO;
 
 static void (*biliOriginalSetDelegate)(UITabBarController *, SEL, id);
 static void (*biliOriginalSetViewControllers)(UITabBarController *, SEL, NSArray<UIViewController *> *, BOOL);
@@ -62,12 +67,14 @@ static void (*biliOriginalLayoutSubviews)(UITabBar *, SEL);
 static void (*biliOriginalPushViewController)(UINavigationController *, SEL, UIViewController *, BOOL);
 static BOOL (*biliOriginalHidesBottomBarWhenPushed)(UIViewController *, SEL);
 static void (*biliOriginalSetHidesBottomBarWhenPushed)(UIViewController *, SEL, BOOL);
+static void (*biliOriginalTabBarDidSelectItem)(UITabBarController *, SEL, UITabBar *, UITabBarItem *);
 
 static BOOL biliOpenRouteURL(NSString *urlString);
 static void biliTriggerFallbackMessageRoute(void);
 static void triggerBiliSearch(UITabBarController *tabBarController);
 static void biliUpdateMessageTabImage(UITabBarController *tabBarController, BOOL selected);
 static void biliApplyMessageIconsToTabBarController(UITabBarController *tabBarController);
+static UIViewController *biliViewControllerForTab(UITabBarController *tbc, UITab *tab) API_AVAILABLE(ios(18.0));
 
 @interface BiliWeakObjectBox : NSObject
 @property (nonatomic, weak) id object;
@@ -76,8 +83,33 @@ static void biliApplyMessageIconsToTabBarController(UITabBarController *tabBarCo
 @implementation BiliWeakObjectBox
 @end
 
+static UIViewController *biliViewControllerForTab(UITabBarController *tbc, UITab *tab) API_AVAILABLE(ios(18.0)) {
+    UIViewController *viewController = tab.viewController;
+    if (viewController) {
+        return viewController;
+    }
+
+    NSString *identifier = tab.identifier;
+    if ([identifier isEqualToString:@"bili.glass.tab.home"]) {
+        return objc_getAssociatedObject(tbc, &kHomeVCKey);
+    }
+    if ([identifier isEqualToString:@"bili.glass.tab.dynamic"]) {
+        return objc_getAssociatedObject(tbc, &kDynamicVCKey);
+    }
+    if ([identifier isEqualToString:@"bili.glass.tab.message"]) {
+        return objc_getAssociatedObject(tbc, &kMessageControllerKey);
+    }
+    if ([identifier isEqualToString:@"bili.glass.tab.mine"]) {
+        BiliWeakObjectBox *mineBox = objc_getAssociatedObject(tbc, &kMineVCKey);
+        return mineBox.object;
+    }
+    return nil;
+}
+
 @interface BiliTabDelegateProxy : NSObject <UITabBarControllerDelegate>
 @property (nonatomic, weak) id<UITabBarControllerDelegate> originalDelegate;
+@property (nonatomic, assign) NSUInteger tapSequence;
+@property (nonatomic, assign) NSUInteger handledDidSelectSequence;
 - (instancetype)initWithDelegate:(id<UITabBarControllerDelegate>)delegate;
 @end
 
@@ -91,7 +123,8 @@ static void biliApplyMessageIconsToTabBarController(UITabBarController *tabBarCo
     return self;
 }
 
-- (BOOL)tabBarController:(UITabBarController *)tabBarController shouldSelectTab:(UITab *)tab {
+- (BOOL)tabBarController:(UITabBarController *)tabBarController
+       shouldSelectTab:(UITab *)tab API_AVAILABLE(ios(18.0)) {
     BOOL isSearchTab = [tab isKindOfClass:NSClassFromString(@"UISearchTab")];
     NSString *identifier = nil;
     SEL identifierSelector = NSSelectorFromString(@"identifier");
@@ -117,23 +150,75 @@ static void biliApplyMessageIconsToTabBarController(UITabBarController *tabBarCo
         return NO;
     }
 
-    id<UITabBarControllerDelegate> delegate = self.originalDelegate;
-    SEL selector = @selector(tabBarController:shouldSelectTab:);
-    if ([delegate respondsToSelector:selector]) {
-        return ((BOOL (*)(id, SEL, UITabBarController *, id))objc_msgSend)(delegate, selector, tabBarController, tab);
+    id<UITabBarControllerDelegate> orig = self.originalDelegate;
+    UIViewController *targetVC = biliViewControllerForTab(tabBarController, tab);
+    BOOL isReselect = (tab == tabBarController.selectedTab);
+    NSUInteger seq = ++self.tapSequence;
+    gDidSelectItemFiredForCurrentTap = NO;
+
+    BOOL shouldSelect = YES;
+    SEL shouldSelectTabSelector = @selector(tabBarController:shouldSelectTab:);
+    SEL shouldSelectViewControllerSelector = @selector(tabBarController:shouldSelectViewController:);
+    if ([orig respondsToSelector:shouldSelectTabSelector]) {
+        shouldSelect = ((BOOL (*)(id, SEL, UITabBarController *, id))objc_msgSend)(
+            orig, shouldSelectTabSelector, tabBarController, tab);
+    } else if ([orig respondsToSelector:shouldSelectViewControllerSelector]) {
+        shouldSelect = ((BOOL (*)(id, SEL, UITabBarController *, UIViewController *))objc_msgSend)(
+            orig, shouldSelectViewControllerSelector, tabBarController, targetVC);
     }
-    return YES;
+
+    if (shouldSelect && isReselect && targetVC) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.handledDidSelectSequence == seq) {
+                return;
+            }
+            self.handledDidSelectSequence = seq;
+
+            SEL didSelectViewControllerSelector = @selector(tabBarController:didSelectViewController:);
+            if ([orig respondsToSelector:didSelectViewControllerSelector]) {
+                ((void (*)(id, SEL, UITabBarController *, UIViewController *))objc_msgSend)(
+                    orig, didSelectViewControllerSelector, tabBarController, targetVC);
+                return;
+            }
+
+            SEL didSelectItemSelector = @selector(tabBar:didSelectItem:);
+            Method baseMethod = class_getInstanceMethod([UITabBarController class], didSelectItemSelector);
+            Method controllerMethod = class_getInstanceMethod(object_getClass(tabBarController), didSelectItemSelector);
+            BOOL overridesDidSelectItem = controllerMethod && baseMethod &&
+                method_getImplementation(controllerMethod) != method_getImplementation(baseMethod);
+            if (!gDidSelectItemFiredForCurrentTap && overridesDidSelectItem && !gIsReplayingDidSelectItem) {
+                UITabBarItem *selectedItem = tabBarController.tabBar.selectedItem ?: targetVC.tabBarItem;
+                gIsReplayingDidSelectItem = YES;
+                @try {
+                    ((void (*)(id, SEL, UITabBar *, UITabBarItem *))objc_msgSend)(
+                        tabBarController, didSelectItemSelector, tabBarController.tabBar, selectedItem);
+                } @catch (__unused NSException *exception) {
+                } @finally {
+                    gIsReplayingDidSelectItem = NO;
+                }
+            }
+        });
+    }
+    return shouldSelect;
 }
 
-- (void)tabBarController:(UITabBarController *)tabBarController didSelectTab:(UITab *)tab {
+- (void)tabBarController:(UITabBarController *)tabBarController
+            didSelectTab:(UITab *)selectedTab
+             previousTab:(UITab *)previousTab API_AVAILABLE(ios(18.0)) {
+    self.handledDidSelectSequence = self.tapSequence;
     UITab *messageTab = objc_getAssociatedObject(tabBarController, &kMessageTabKey);
-    BOOL isMessageTab = messageTab && tab == messageTab;
+    BOOL isMessageTab = messageTab && selectedTab == messageTab;
     biliUpdateMessageTabImage(tabBarController, isMessageTab);
 
-    id<UITabBarControllerDelegate> delegate = self.originalDelegate;
-    SEL selector = @selector(tabBarController:didSelectTab:);
-    if ([delegate respondsToSelector:selector]) {
-        ((void (*)(id, SEL, UITabBarController *, id))objc_msgSend)(delegate, selector, tabBarController, tab);
+    id<UITabBarControllerDelegate> orig = self.originalDelegate;
+    SEL didSelectTabSelector = NSSelectorFromString(@"tabBarController:didSelectTab:previousTab:");
+    if ([orig respondsToSelector:didSelectTabSelector]) {
+        ((void (*)(id, SEL, UITabBarController *, id, id))objc_msgSend)(
+            orig, didSelectTabSelector, tabBarController, selectedTab, previousTab);
+    } else if ([orig respondsToSelector:@selector(tabBarController:didSelectViewController:)]) {
+        UIViewController *viewController = biliViewControllerForTab(tabBarController, selectedTab);
+        ((void (*)(id, SEL, UITabBarController *, UIViewController *))objc_msgSend)(
+            orig, @selector(tabBarController:didSelectViewController:), tabBarController, viewController);
     }
 }
 
@@ -791,6 +876,12 @@ static void biliHookSetHidesBottomBarWhenPushed(UIViewController *viewController
     biliOriginalSetHidesBottomBarWhenPushed(viewController, selector, hides);
 }
 
+static void biliHookTabBarDidSelectItem(UITabBarController *tabBarController, SEL selector,
+                                       UITabBar *tabBar, UITabBarItem *item) {
+    gDidSelectItemFiredForCurrentTap = YES;
+    biliOriginalTabBarDidSelectItem(tabBarController, selector, tabBar, item);
+}
+
 static void biliAttachDelegateProxy(UITabBarController *tabBarController) {
     id currentDelegate = tabBarController.delegate;
     BiliTabDelegateProxy *proxy = objc_getAssociatedObject(tabBarController, &kDelegateProxyKey);
@@ -879,6 +970,8 @@ static void biliHookSetViewControllers(UITabBarController *tabBarController, SEL
         UIViewController *homeController = categories[0].firstObject;
         UIViewController *dynamicController = categories[1].firstObject;
         UIViewController *mineController = categories[2].firstObject;
+        objc_setAssociatedObject(tabBarController, &kHomeVCKey, homeController, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(tabBarController, &kDynamicVCKey, dynamicController, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         BiliWeakObjectBox *mineBox = objc_getAssociatedObject(tabBarController, &kMineVCKey);
         if (!mineBox) {
             mineBox = [BiliWeakObjectBox new];
@@ -1190,6 +1283,8 @@ static void BiliGlassTabInit(void) {
     biliSwizzleInstanceMethod([UIViewController class], @selector(setHidesBottomBarWhenPushed:),
                               (IMP)biliHookSetHidesBottomBarWhenPushed,
                               (IMP *)&biliOriginalSetHidesBottomBarWhenPushed);
+    biliSwizzleInstanceMethod([UITabBarController class], @selector(tabBar:didSelectItem:),
+                              (IMP)biliHookTabBarDidSelectItem, (IMP *)&biliOriginalTabBarDidSelectItem);
     biliSwizzleInstanceMethod([UITabBar class], @selector(layoutSubviews),
                               (IMP)biliHookLayoutSubviews, (IMP *)&biliOriginalLayoutSubviews);
 }
