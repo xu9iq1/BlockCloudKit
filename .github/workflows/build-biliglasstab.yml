@@ -1,0 +1,31 @@
+name: Build BiliGlassTab dylib
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - BiliGlassTab.m
+      - .github/workflows/build-biliglasstab.yml
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 iOS dylib
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=15.0 -fobjc-arc -shared -framework UIKit -framework Foundation -install_name @rpath/BiliGlassTab.dylib BiliGlassTab.m -o BiliGlassTab.dylib
+
+      - name: Ad-hoc sign
+        run: codesign -f -s - BiliGlassTab.dylib
+
+      - name: Inspect linked libraries
+        run: otool -L BiliGlassTab.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BiliGlassTab-dylib
+          path: BiliGlassTab.dylib
