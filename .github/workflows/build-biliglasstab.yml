@@ -16,7 +16,7 @@ jobs:
 
       - name: Compile arm64 iOS dylib
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=15.0 -fobjc-arc -shared -framework UIKit -framework Foundation -install_name @rpath/BiliGlassTab.dylib BiliGlassTab.m -o BiliGlassTab.dylib
+          xcrun -sdk iphoneos clang -arch arm64 -mios-version-min=15.0 -fobjc-arc -shared -framework UIKit -framework Foundation -framework CoreGraphics -install_name @rpath/BiliGlassTab.dylib BiliGlassTab.m -o BiliGlassTab.dylib
 
       - name: Ad-hoc sign
         run: codesign -f -s - BiliGlassTab.dylib
