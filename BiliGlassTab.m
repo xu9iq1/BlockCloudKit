@@ -31,17 +31,26 @@ static const BOOL kEnableClearGlassTabBar = YES;
 static char kDelegateProxyKey;
 static char kRebuildingKey;
 static char kMessageControllerKey;
+static char kMessageTabKey;
 static char kMessageFallbackKey;
+static char kInitialHomeSelectionVerificationScheduledKey;
 static char kIsInjectedMsgRootKey;
 static char kGlassEffectUpdatedKey;
+
+static UIImage *gCapturedEnvelopeImage;
+static UIImage *gMessageImageUnselected;
+static UIImage *gMessageImageSelected;
 
 static void (*biliOriginalSetDelegate)(UITabBarController *, SEL, id);
 static void (*biliOriginalSetViewControllers)(UITabBarController *, SEL, NSArray<UIViewController *> *, BOOL);
 static void (*biliOriginalViewWillAppear)(UIViewController *, SEL, BOOL);
+static void (*biliOriginalViewDidLayoutSubviews)(UIViewController *, SEL);
+static void (*biliOriginalViewDidAppear)(UIViewController *, SEL, BOOL);
 static void (*biliOriginalLayoutSubviews)(UITabBar *, SEL);
 
 static BOOL biliOpenRouteURL(NSString *urlString);
 static void triggerBiliSearch(UITabBarController *tabBarController);
+static void biliUpdateMessageTabImage(UITabBarController *tabBarController, BOOL selected);
 
 @interface BiliTabDelegateProxy : NSObject <UITabBarControllerDelegate>
 @property (nonatomic, weak) id<UITabBarControllerDelegate> originalDelegate;
@@ -58,9 +67,8 @@ static void triggerBiliSearch(UITabBarController *tabBarController);
     return self;
 }
 
-- (BOOL)tabBarController:(UITabBarController *)tabBarController shouldSelectTab:(id)tab {
-    Class searchTabClass = NSClassFromString(@"UISearchTab");
-    BOOL isSearchTab = searchTabClass && [tab isKindOfClass:searchTabClass];
+- (BOOL)tabBarController:(UITabBarController *)tabBarController shouldSelectTab:(UITab *)tab {
+    BOOL isSearchTab = [tab isKindOfClass:NSClassFromString(@"UISearchTab")];
     NSString *identifier = nil;
     SEL identifierSelector = NSSelectorFromString(@"identifier");
     if ([tab respondsToSelector:identifierSelector]) {
@@ -95,6 +103,18 @@ static void triggerBiliSearch(UITabBarController *tabBarController);
         return ((BOOL (*)(id, SEL, UITabBarController *, id))objc_msgSend)(delegate, selector, tabBarController, tab);
     }
     return YES;
+}
+
+- (void)tabBarController:(UITabBarController *)tabBarController didSelectTab:(UITab *)tab {
+    UITab *messageTab = objc_getAssociatedObject(tabBarController, &kMessageTabKey);
+    BOOL isMessageTab = messageTab && tab == messageTab;
+    biliUpdateMessageTabImage(tabBarController, isMessageTab);
+
+    id<UITabBarControllerDelegate> delegate = self.originalDelegate;
+    SEL selector = @selector(tabBarController:didSelectTab:);
+    if ([delegate respondsToSelector:selector]) {
+        ((void (*)(id, SEL, UITabBarController *, id))objc_msgSend)(delegate, selector, tabBarController, tab);
+    }
 }
 
 - (BOOL)respondsToSelector:(SEL)selector {
@@ -296,6 +316,74 @@ static UIImage *biliTabImage(UIViewController *controller, NSString *fallbackSym
     return image ?: [UIImage systemImageNamed:fallbackSymbol];
 }
 
+static UIImage *biliRenderTintedBitmap(UIImage *sourceImage, UIColor *tintColor, CGSize targetSize) {
+    if (!sourceImage || sourceImage.size.width <= 0.0 || sourceImage.size.height <= 0.0 ||
+        CGSizeEqualToSize(targetSize, CGSizeZero)) {
+        return nil;
+    }
+
+    UIImage *templateImage = [sourceImage imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    CGFloat scale = MIN(targetSize.width / templateImage.size.width, targetSize.height / templateImage.size.height);
+    CGSize imageSize = CGSizeMake(templateImage.size.width * scale, templateImage.size.height * scale);
+    CGRect imageRect = CGRectMake((targetSize.width - imageSize.width) / 2.0,
+                                  (targetSize.height - imageSize.height) / 2.0,
+                                  imageSize.width, imageSize.height);
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:targetSize];
+    UIImage *bitmap = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        CGContextSetFillColorWithColor(context.CGContext, tintColor.CGColor);
+        CGContextFillRect(context.CGContext, (CGRect){CGPointZero, targetSize});
+        CGContextSetBlendMode(context.CGContext, kCGBlendModeDestinationIn);
+        [templateImage drawInRect:imageRect];
+    }];
+    return [bitmap imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+static void biliBuildMessageImagePair(UIImage *sourceImage) {
+    UIImage *lightGray = biliRenderTintedBitmap(sourceImage, [UIColor colorWithRed:0x61 / 255.0
+                                                                              green:0x66 / 255.0
+                                                                               blue:0x6D / 255.0
+                                                                              alpha:1.0], CGSizeMake(24.0, 24.0));
+    UIImage *darkGray = biliRenderTintedBitmap(sourceImage, [UIColor colorWithRed:0x94 / 255.0
+                                                                             green:0x99 / 255.0
+                                                                              blue:0xA0 / 255.0
+                                                                             alpha:1.0], CGSizeMake(24.0, 24.0));
+    UIImageAsset *grayAsset = [[UIImageAsset alloc] init];
+    [grayAsset registerImage:lightGray
+         withTraitCollection:[UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight]];
+    [grayAsset registerImage:darkGray
+         withTraitCollection:[UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark]];
+    gMessageImageUnselected = [grayAsset imageWithTraitCollection:UITraitCollection.currentTraitCollection];
+    gMessageImageSelected = biliRenderTintedBitmap(sourceImage, [UIColor colorWithRed:0xFB / 255.0
+                                                                                 green:0x72 / 255.0
+                                                                                  blue:0x99 / 255.0
+                                                                                 alpha:1.0], CGSizeMake(24.0, 24.0));
+}
+
+static void biliEnsureMessageImagePair(void) {
+    if (gMessageImageUnselected && gMessageImageSelected) {
+        return;
+    }
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:20.0 weight:UIImageSymbolWeightRegular];
+    UIImage *fallbackImage = [UIImage systemImageNamed:@"envelope" withConfiguration:configuration];
+    biliBuildMessageImagePair(gCapturedEnvelopeImage ?: fallbackImage);
+}
+
+static void biliUpdateMessageTabImage(UITabBarController *tabBarController, BOOL selected) {
+    biliEnsureMessageImagePair();
+    UIImage *image = selected ? gMessageImageSelected : gMessageImageUnselected;
+    UITab *messageTab = objc_getAssociatedObject(tabBarController, &kMessageTabKey);
+    SEL setImageSelector = NSSelectorFromString(@"setImage:");
+    if ([messageTab respondsToSelector:setImageSelector]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(messageTab, setImageSelector, image);
+    }
+
+    UIViewController *messageController = objc_getAssociatedObject(tabBarController, &kMessageControllerKey);
+    UITabBarItem *item = messageController.tabBarItem;
+    item.image = image;
+    item.selectedImage = image;
+}
+
 static UINavigationController *biliWrapMessageController(UIViewController *messageController,
                                                           UIViewController *homeController) {
     Class navigationClass = NSClassFromString(kBiliNavControllerClass);
@@ -367,47 +455,10 @@ static UIViewController *biliMessageControllerForTabBar(UITabBarController *tabB
 }
 
 static UISearchTab *biliCreateSearchTab(Class searchTabClass) API_AVAILABLE(ios(18.0)) {
-    UIViewController *(^provider)(void) = ^UIViewController *{
-        return [[UIViewController alloc] init];
-    };
-
-    SEL providerInitializer = NSSelectorFromString(@"initWithViewControllerProvider:");
-    if ([searchTabClass instancesRespondToSelector:providerInitializer]) {
-        @try {
-            id allocated = biliAllocate(searchTabClass);
-            id result = ((id (*)(id, SEL, id))objc_msgSend)(allocated, providerInitializer, provider);
-            if ([result isKindOfClass:searchTabClass]) {
-                return result;
-            }
-        } @catch (__unused NSException *exception) {
-        }
-    }
-
-    SEL tabInitializer = NSSelectorFromString(@"initWithTitle:image:identifier:viewControllerProvider:");
-    if ([searchTabClass instancesRespondToSelector:tabInitializer]) {
-        @try {
-            id allocated = biliAllocate(searchTabClass);
-            id result = ((id (*)(id, SEL, id, id, id, id))objc_msgSend)(
-                allocated, tabInitializer, @"Search", [UIImage systemImageNamed:@"magnifyingglass"],
-                @"bili.glass.tab.search", provider);
-            if ([result isKindOfClass:searchTabClass]) {
-                return result;
-            }
-        } @catch (__unused NSException *exception) {
-        }
-    }
-
-    SEL defaultInitializer = @selector(init);
-    if ([searchTabClass instancesRespondToSelector:defaultInitializer]) {
-        @try {
-            id result = ((id (*)(id, SEL))objc_msgSend)(biliAllocate(searchTabClass), defaultInitializer);
-            if ([result isKindOfClass:searchTabClass]) {
-                return result;
-            }
-        } @catch (__unused NSException *exception) {
-        }
-    }
-    return nil;
+    return [[searchTabClass alloc] initWithViewControllerProvider:^UIViewController *(__kindof UITab *tab) {
+        (void)tab;
+        return [UIViewController new];
+    }];
 }
 
 static void biliAttachDelegateProxy(UITabBarController *tabBarController) {
@@ -500,48 +551,83 @@ static void biliHookSetViewControllers(UITabBarController *tabBarController, SEL
         BOOL messageFallback = NO;
         UIViewController *messageController = biliMessageControllerForTabBar(tabBarController, homeController, &messageFallback);
 
-        NSMutableArray *tabs = [NSMutableArray array];
-        UITab *homeTab = biliCreateTab(tabClass, @"首页", biliTabImage(homeController, @"house"),
-                                      @"bili.glass.tab.home", homeController);
-        if (homeTab) {
-            [tabs addObject:homeTab];
-        }
-        UITab *dynamicTab = nil;
+        NSMutableArray<UIViewController *> *regularControllers = [NSMutableArray arrayWithObjects:homeController, nil];
         if (dynamicController) {
-            dynamicTab = biliCreateTab(tabClass, @"动态", biliTabImage(dynamicController, @"sparkles"),
-                                       @"bili.glass.tab.dynamic", dynamicController);
-            if (dynamicTab) {
-                [tabs addObject:dynamicTab];
-            }
+            [regularControllers addObject:dynamicController];
         }
+        [regularControllers addObject:messageController];
+        [regularControllers addObject:mineController];
 
-        UITab *messageTab = biliCreateTab(tabClass, @"消息", [UIImage systemImageNamed:@"envelope"],
-                                         messageFallback ? @"bili.glass.tab.message.fallback" : @"bili.glass.tab.message",
-                                         messageController);
-        if (messageTab) {
-            [tabs addObject:messageTab];
-        }
-
-        UITab *mineTab = biliCreateTab(tabClass, @"我的", biliTabImage(mineController, @"person"),
-                                      @"bili.glass.tab.mine", mineController);
-        if (mineTab) {
-            [tabs addObject:mineTab];
-        }
-        UISearchTab *searchTab = biliCreateSearchTab(searchTabClass);
-        if (searchTab) {
-            [tabs addObject:searchTab];
-        }
-        if (!homeTab || !messageTab || !mineTab || !searchTab || (dynamicController && !dynamicTab)) {
-            biliOriginalOrRebuildTabs(tabBarController, selector, viewControllers, animated);
-            return;
-        }
-
-        biliAttachDelegateProxy(tabBarController);
         objc_setAssociatedObject(tabBarController, &kRebuildingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         @try {
-            ((void (*)(id, SEL, id))objc_msgSend)(tabBarController, setTabsSelector, tabs);
+            biliOriginalOrRebuildTabs(tabBarController, selector, regularControllers, animated);
+            biliAttachDelegateProxy(tabBarController);
+            biliEnsureMessageImagePair();
+
+            NSMutableArray *newTabs = [NSMutableArray array];
+            UITab *homeTab = biliCreateTab(tabClass, @"首页", biliTabImage(homeController, @"house"),
+                                          @"bili.glass.tab.home", homeController);
+            if (homeTab) {
+                [newTabs addObject:homeTab];
+            }
+            UITab *dynamicTab = nil;
+            if (dynamicController) {
+                dynamicTab = biliCreateTab(tabClass, @"动态", biliTabImage(dynamicController, @"sparkles"),
+                                           @"bili.glass.tab.dynamic", dynamicController);
+                if (dynamicTab) {
+                    [newTabs addObject:dynamicTab];
+                }
+            }
+
+            UITab *messageTab = biliCreateTab(tabClass, @"消息", gMessageImageUnselected,
+                                              messageFallback ? @"bili.glass.tab.message.fallback" : @"bili.glass.tab.message",
+                                              messageController);
+            if (messageTab) {
+                [newTabs addObject:messageTab];
+            }
+
+            UITab *mineTab = biliCreateTab(tabClass, @"我的", biliTabImage(mineController, @"person"),
+                                          @"bili.glass.tab.mine", mineController);
+            if (mineTab) {
+                [newTabs addObject:mineTab];
+            }
+            UISearchTab *searchTab = biliCreateSearchTab(searchTabClass);
+            if (searchTab) {
+                [newTabs addObject:searchTab];
+            }
+            if (!homeTab || !messageTab || !mineTab || !searchTab || (dynamicController && !dynamicTab)) {
+                return;
+            }
+
+            objc_setAssociatedObject(tabBarController, &kMessageTabKey, messageTab, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            ((void (*)(id, SEL, id))objc_msgSend)(tabBarController, setTabsSelector, newTabs);
+            biliUpdateMessageTabImage(tabBarController, NO);
+
+            tabBarController.selectedTab = homeTab;
+            tabBarController.selectedIndex = 0;
+            UIView *homeView = homeController.view;
+            if (!tabBarController.selectedViewController || !homeView.window || CGRectIsEmpty(homeView.bounds)) {
+                [homeView setNeedsLayout];
+            }
+
+            if (!objc_getAssociatedObject(tabBarController, &kInitialHomeSelectionVerificationScheduledKey)) {
+                objc_setAssociatedObject(tabBarController, &kInitialHomeSelectionVerificationScheduledKey, @YES,
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                __weak UITabBarController *weakTabBarController = tabBarController;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    UITabBarController *controller = weakTabBarController;
+                    if (controller && controller.selectedTab != homeTab) {
+                        controller.selectedTab = homeTab;
+                        controller.selectedIndex = 0;
+                        UIView *view = homeController.view;
+                        if (!controller.selectedViewController || !view.window || CGRectIsEmpty(view.bounds)) {
+                            [view setNeedsLayout];
+                        }
+                    }
+                });
+            }
         } @finally {
-            objc_setAssociatedObject(tabBarController, &kRebuildingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(tabBarController, &kRebuildingKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         return;
     }
@@ -556,6 +642,85 @@ static void biliHookViewWillAppear(UIViewController *viewController, SEL selecto
         viewController.navigationItem.leftBarButtonItem = nil;
         viewController.navigationItem.leftBarButtonItems = nil;
     }
+}
+
+static void biliFindEnvelopeCandidates(UIView *view, UIView *coordinateView, UIImageView **bestMatch,
+                                      CGFloat *bestMidX, CGFloat *bestMinY) {
+    if (!view || view.hidden || view.alpha <= 0.01) {
+        return;
+    }
+
+    if ([view isKindOfClass:[UIImageView class]]) {
+        UIImageView *imageView = (UIImageView *)view;
+        CGSize imageSize = imageView.image.size;
+        if (imageView.image && imageSize.width >= 18.0 && imageSize.width <= 28.0 &&
+            imageSize.height >= 18.0 && imageSize.height <= 28.0) {
+            CGRect rect = [imageView convertRect:imageView.bounds toView:coordinateView];
+            CGFloat midX = CGRectGetMidX(rect);
+            CGFloat minY = CGRectGetMinY(rect);
+            CGFloat maxY = CGRectGetMaxY(rect);
+            CGFloat safeTop = coordinateView.safeAreaInsets.top;
+            if (midX > coordinateView.bounds.size.width * 0.78 &&
+                minY >= safeTop - 8.0 && maxY <= safeTop + 56.0 &&
+                (midX > *bestMidX || (midX == *bestMidX && minY < *bestMinY))) {
+                *bestMatch = imageView;
+                *bestMidX = midX;
+                *bestMinY = minY;
+            }
+        }
+    }
+
+    for (UIView *subview in view.subviews) {
+        biliFindEnvelopeCandidates(subview, coordinateView, bestMatch, bestMidX, bestMinY);
+    }
+}
+
+static void biliCaptureNativeEnvelopeImage(UIViewController *viewController) {
+    if (gCapturedEnvelopeImage) {
+        return;
+    }
+    NSString *className = NSStringFromClass([viewController class]);
+    if ([className rangeOfString:@"HomeViewController"].location == NSNotFound) {
+        return;
+    }
+
+    UIView *homeView = viewController.view;
+    UIImageView *bestMatch = nil;
+    CGFloat bestMidX = -CGFLOAT_MAX;
+    CGFloat bestMinY = CGFLOAT_MAX;
+    biliFindEnvelopeCandidates(homeView, homeView, &bestMatch, &bestMidX, &bestMinY);
+    biliFindEnvelopeCandidates(viewController.navigationController.navigationBar, homeView,
+                               &bestMatch, &bestMidX, &bestMinY);
+    if (!bestMatch) {
+        return;
+    }
+
+    gCapturedEnvelopeImage = [bestMatch.image copy];
+    biliBuildMessageImagePair(gCapturedEnvelopeImage);
+    UITabBarController *tabBarController = viewController.tabBarController;
+    Class mainTabBarClass = NSClassFromString(kBiliMainTabBarClass);
+    if (tabBarController && mainTabBarClass && [tabBarController isKindOfClass:mainTabBarClass]) {
+        UITab *messageTab = objc_getAssociatedObject(tabBarController, &kMessageTabKey);
+        id selectedTab = nil;
+        SEL selectedTabSelector = NSSelectorFromString(@"selectedTab");
+        if ([tabBarController respondsToSelector:selectedTabSelector]) {
+            selectedTab = ((id (*)(id, SEL))objc_msgSend)(tabBarController, selectedTabSelector);
+        }
+        BOOL messageSelected = messageTab && (selectedTab == messageTab ||
+            (!selectedTab && tabBarController.selectedViewController ==
+                objc_getAssociatedObject(tabBarController, &kMessageControllerKey)));
+        biliUpdateMessageTabImage(tabBarController, messageSelected);
+    }
+}
+
+static void biliHookViewDidLayoutSubviews(UIViewController *viewController, SEL selector) {
+    biliOriginalViewDidLayoutSubviews(viewController, selector);
+    biliCaptureNativeEnvelopeImage(viewController);
+}
+
+static void biliHookViewDidAppear(UIViewController *viewController, SEL selector, BOOL animated) {
+    biliOriginalViewDidAppear(viewController, selector, animated);
+    biliCaptureNativeEnvelopeImage(viewController);
 }
 
 static void biliUpdateGlassEffectsInView(UIView *view, Class glassEffectClass) {
@@ -620,6 +785,10 @@ static void BiliGlassTabInit(void) {
                               (IMP)biliHookSetViewControllers, (IMP *)&biliOriginalSetViewControllers);
     biliSwizzleInstanceMethod([UIViewController class], @selector(viewWillAppear:),
                               (IMP)biliHookViewWillAppear, (IMP *)&biliOriginalViewWillAppear);
+    biliSwizzleInstanceMethod([UIViewController class], @selector(viewDidLayoutSubviews),
+                              (IMP)biliHookViewDidLayoutSubviews, (IMP *)&biliOriginalViewDidLayoutSubviews);
+    biliSwizzleInstanceMethod([UIViewController class], @selector(viewDidAppear:),
+                              (IMP)biliHookViewDidAppear, (IMP *)&biliOriginalViewDidAppear);
     biliSwizzleInstanceMethod([UITabBar class], @selector(layoutSubviews),
                               (IMP)biliHookLayoutSubviews, (IMP *)&biliOriginalLayoutSubviews);
 }
