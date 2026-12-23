@@ -106,7 +106,7 @@ static void triggerBiliSearch(UITabBarController *tabBarController);
     if (signature) {
         return signature;
     }
-    return [self.originalDelegate methodSignatureForSelector:selector];
+    return [(id)self.originalDelegate methodSignatureForSelector:selector];
 }
 
 - (void)forwardInvocation:(NSInvocation *)invocation {
@@ -279,7 +279,7 @@ static id biliAllocate(Class cls) {
 }
 
 static UITab *biliCreateTab(Class tabClass, NSString *title, UIImage *image, NSString *identifier,
-                            UIViewController *viewController) {
+                            UIViewController *viewController) API_AVAILABLE(ios(18.0)) {
     SEL initializer = NSSelectorFromString(@"initWithTitle:image:identifier:viewControllerProvider:");
     if (!tabClass || ![tabClass instancesRespondToSelector:initializer]) {
         return nil;
@@ -305,15 +305,15 @@ static UINavigationController *biliWrapMessageController(UIViewController *messa
     }
     Class homeNavigationClass = homeNavigationController ? object_getClass(homeNavigationController) : Nil;
 
-    NSArray *candidates = @[
-        navigationClass ?: [NSNull null],
-        homeNavigationClass ?: [NSNull null],
-        [UINavigationController class]
-    ];
+    NSMutableArray *candidates = [NSMutableArray array];
+    if (navigationClass) {
+        [candidates addObject:(id)navigationClass];
+    }
+    if (homeNavigationClass) {
+        [candidates addObject:(id)homeNavigationClass];
+    }
+    [candidates addObject:[UINavigationController class]];
     for (id candidate in candidates) {
-        if (candidate == [NSNull null]) {
-            continue;
-        }
         Class cls = (Class)candidate;
         if (![cls isSubclassOfClass:[UINavigationController class]]) {
             continue;
@@ -366,7 +366,7 @@ static UIViewController *biliMessageControllerForTabBar(UITabBarController *tabB
     return cached;
 }
 
-static UISearchTab *biliCreateSearchTab(Class searchTabClass) {
+static UISearchTab *biliCreateSearchTab(Class searchTabClass) API_AVAILABLE(ios(18.0)) {
     UIViewController *(^provider)(void) = ^UIViewController *{
         return [[UIViewController alloc] init];
     };
