@@ -322,20 +322,23 @@ static UIImage *biliRenderTintedBitmap(UIImage *sourceImage, UIColor *tintColor,
         return nil;
     }
 
-    UIImage *templateImage = [sourceImage imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    CGFloat scale = MIN(targetSize.width / templateImage.size.width, targetSize.height / templateImage.size.height);
-    CGSize imageSize = CGSizeMake(templateImage.size.width * scale, templateImage.size.height * scale);
-    CGRect imageRect = CGRectMake((targetSize.width - imageSize.width) / 2.0,
-                                  (targetSize.height - imageSize.height) / 2.0,
-                                  imageSize.width, imageSize.height);
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:targetSize];
-    UIImage *bitmap = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        CGContextSetFillColorWithColor(context.CGContext, tintColor.CGColor);
-        CGContextFillRect(context.CGContext, (CGRect){CGPointZero, targetSize});
-        CGContextSetBlendMode(context.CGContext, kCGBlendModeDestinationIn);
-        [templateImage drawInRect:imageRect];
+    UIImage *tinted = [[sourceImage imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]
+                       imageWithTintColor:tintColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+    CGSize imageBoxSize = CGSizeMake(targetSize.width - 2.0, targetSize.height - 2.0);
+    CGFloat scale = MIN(imageBoxSize.width / tinted.size.width, imageBoxSize.height / tinted.size.height);
+    CGSize imageSize = CGSizeMake(tinted.size.width * scale, tinted.size.height * scale);
+    CGRect drawRect = CGRectMake((targetSize.width - imageSize.width) / 2.0,
+                                 (targetSize.height - imageSize.height) / 2.0,
+                                 imageSize.width, imageSize.height);
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.opaque = NO;
+    format.scale = [UIScreen mainScreen].scale;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:targetSize format:format];
+    UIImage *rendered = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        (void)context;
+        [tinted drawInRect:drawRect];
     }];
-    return [bitmap imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    return [rendered imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
 static void biliBuildMessageImagePair(UIImage *sourceImage) {
@@ -352,7 +355,15 @@ static void biliBuildMessageImagePair(UIImage *sourceImage) {
          withTraitCollection:[UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight]];
     [grayAsset registerImage:darkGray
          withTraitCollection:[UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark]];
-    gMessageImageUnselected = [grayAsset imageWithTraitCollection:UITraitCollection.currentTraitCollection];
+    UIImage *assetImage = [grayAsset imageWithTraitCollection:UITraitCollection.currentTraitCollection];
+    UIImage *originalAssetImage = [assetImage imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    if (originalAssetImage.size.width <= 25.0 && originalAssetImage.size.height <= 25.0) {
+        gMessageImageUnselected = originalAssetImage;
+    } else {
+        UIImage *variant = UITraitCollection.currentTraitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? darkGray : lightGray;
+        gMessageImageUnselected = [variant imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    }
     gMessageImageSelected = biliRenderTintedBitmap(sourceImage, [UIColor colorWithRed:0xFB / 255.0
                                                                                  green:0x72 / 255.0
                                                                                   blue:0x99 / 255.0
@@ -604,7 +615,6 @@ static void biliHookSetViewControllers(UITabBarController *tabBarController, SEL
             biliUpdateMessageTabImage(tabBarController, NO);
 
             tabBarController.selectedTab = homeTab;
-            tabBarController.selectedIndex = 0;
             UIView *homeView = homeController.view;
             if (!tabBarController.selectedViewController || !homeView.window || CGRectIsEmpty(homeView.bounds)) {
                 [homeView setNeedsLayout];
@@ -618,7 +628,6 @@ static void biliHookSetViewControllers(UITabBarController *tabBarController, SEL
                     UITabBarController *controller = weakTabBarController;
                     if (controller && controller.selectedTab != homeTab) {
                         controller.selectedTab = homeTab;
-                        controller.selectedIndex = 0;
                         UIView *view = homeController.view;
                         if (!controller.selectedViewController || !view.window || CGRectIsEmpty(view.bounds)) {
                             [view setNeedsLayout];
@@ -644,6 +653,37 @@ static void biliHookViewWillAppear(UIViewController *viewController, SEL selecto
     }
 }
 
+static BOOL biliImageHasTransparentCorners(UIImage *image) {
+    if (!image.CGImage) {
+        return NO;
+    }
+
+    uint8_t pixelData[4 * 4 * 4] = {0};
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    if (!colorSpace) {
+        return NO;
+    }
+    CGContextRef bitmapContext = CGBitmapContextCreate(pixelData, 4, 4, 8, 4 * 4, colorSpace,
+                                                        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(colorSpace);
+    if (!bitmapContext) {
+        return NO;
+    }
+
+    UIGraphicsPushContext(bitmapContext);
+    [image drawInRect:CGRectMake(0.0, 0.0, 4.0, 4.0)];
+    UIGraphicsPopContext();
+    CGContextRelease(bitmapContext);
+
+    const NSUInteger cornerOffsets[] = {3, (3 * 4) + 3, (12 * 4) + 3, (15 * 4) + 3};
+    for (NSUInteger index = 0; index < sizeof(cornerOffsets) / sizeof(cornerOffsets[0]); index++) {
+        if (pixelData[cornerOffsets[index]] >= 250) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 static void biliFindEnvelopeCandidates(UIView *view, UIView *coordinateView, UIImageView **bestMatch,
                                       CGFloat *bestMidX, CGFloat *bestMinY) {
     if (!view || view.hidden || view.alpha <= 0.01) {
@@ -653,8 +693,10 @@ static void biliFindEnvelopeCandidates(UIView *view, UIView *coordinateView, UII
     if ([view isKindOfClass:[UIImageView class]]) {
         UIImageView *imageView = (UIImageView *)view;
         CGSize imageSize = imageView.image.size;
-        if (imageView.image && imageSize.width >= 18.0 && imageSize.width <= 28.0 &&
-            imageSize.height >= 18.0 && imageSize.height <= 28.0) {
+        if (imageView.image && imageView.image.renderingMode == UIImageRenderingModeAlwaysTemplate &&
+            imageSize.width >= 18.0 && imageSize.width <= 26.0 &&
+            imageSize.height >= 18.0 && imageSize.height <= 26.0 &&
+            biliImageHasTransparentCorners(imageView.image)) {
             CGRect rect = [imageView convertRect:imageView.bounds toView:coordinateView];
             CGFloat midX = CGRectGetMidX(rect);
             CGFloat minY = CGRectGetMinY(rect);
