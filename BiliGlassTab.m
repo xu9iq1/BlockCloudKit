@@ -46,6 +46,7 @@ static UIImage *gMsgUnselectedIcon = nil;
 static UIImage *gMsgSelectedIcon = nil;
 static UIImage *gSearchUnselectedIcon = nil;
 static UITabBarController *gMainTabBarController;
+static __weak UIViewController *gMineVC = nil;
 static UIUserInterfaceStyle gLastAppliedStyle = UIUserInterfaceStyleUnspecified;
 
 static void (*biliOriginalSetDelegate)(UITabBarController *, SEL, id);
@@ -492,9 +493,8 @@ static UIImage *biliRenderMatchedIcon(UIImage *source, UIColor *tintColor, CGSiz
 
     CGFloat drawWidth = targetWidthPt;
     CGFloat drawHeight = drawWidth * (trimRect.size.height / trimRect.size.width);
-    CGFloat maxHeight = canvasPt.height - 2.0;
-    if (drawHeight > maxHeight) {
-        CGFloat ratio = maxHeight / drawHeight;
+    if (drawHeight > canvasPt.height) {
+        CGFloat ratio = canvasPt.height / drawHeight;
         drawWidth *= ratio;
         drawHeight *= ratio;
     }
@@ -505,9 +505,9 @@ static UIImage *biliRenderMatchedIcon(UIImage *source, UIColor *tintColor, CGSiz
     format.opaque = NO;
     format.scale = scale;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:canvasPt format:format];
-    UIImage *croppedMask = [UIImage imageWithCGImage:croppedImage scale:1.0 orientation:UIImageOrientationUp];
+    UIImage *croppedImg = [UIImage imageWithCGImage:croppedImage scale:1.0 orientation:UIImageOrientationUp];
     UIImage *rendered = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        [croppedMask drawInRect:drawRect];
+        [croppedImg drawInRect:drawRect];
         [tintColor setFill];
         UIRectFillUsingBlendMode(drawRect, kCGBlendModeSourceIn);
     }];
@@ -528,10 +528,6 @@ static UIImage *biliResolveTabImage(UIImage *image, UITabBarController *tabBarCo
     return asset ? [asset imageWithTraitCollection:tabBarController.traitCollection] : image;
 }
 
-static CGFloat biliClampMetric(CGFloat value, CGFloat fallback, CGFloat minimum, CGFloat maximum) {
-    return MIN(maximum, MAX(minimum, value > 0.0 ? value : fallback));
-}
-
 static void biliRebuildMatchedIcons(UITabBarController *tabBarController, UIImage *sourceOutline) {
     if (!tabBarController) {
         return;
@@ -540,29 +536,42 @@ static void biliRebuildMatchedIcons(UITabBarController *tabBarController, UIImag
     UIViewController *homeController = tabBarController.viewControllers.firstObject;
     UIImage *homeImage = biliResolveTabImage(homeController.tabBarItem.image, tabBarController);
     UIImage *homeSelectedImage = biliResolveTabImage(homeController.tabBarItem.selectedImage, tabBarController);
-    CGSize canvasPt = CGSizeMake(26.0, 26.0);
-    CGFloat refWidthPt = 24.0;
+    UIViewController *mineController = gMineVC;
+    UIImage *mineImage = biliResolveTabImage(mineController.tabBarItem.image, tabBarController);
+    if (!mineImage) {
+        mineImage = homeImage;
+    }
+    UIImage *mineSelectedImage = biliResolveTabImage(mineController.tabBarItem.selectedImage, tabBarController);
+    if (!mineSelectedImage) {
+        mineSelectedImage = homeSelectedImage;
+    }
+    CGSize canvasPt = mineImage.size;
+    if (!(canvasPt.width > 0.0 && canvasPt.height > 0.0 &&
+          canvasPt.width < CGFLOAT_MAX && canvasPt.height < CGFLOAT_MAX)) {
+        canvasPt = CGSizeMake(26.0, 26.0);
+    }
+    CGFloat msgTargetWidthPt = 0.0;
     UIColor *unselectedColor = tabBarController.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
         ? biliFallbackColor(0x75, 0x75, 0x78) : biliFallbackColor(0x61, 0x66, 0x6D);
     UIColor *selectedColor = biliFallbackColor(0xFB, 0x72, 0x99);
-    if (homeImage) {
-        canvasPt = CGSizeMake(biliClampMetric(homeImage.size.width, 26.0, 24.0, 30.0),
-                              biliClampMetric(homeImage.size.height, 26.0, 24.0, 30.0));
-        CGRect homeTrimRect = CGRectZero;
-        CGSize homeVisiblePointSize = CGSizeZero;
+    if (mineImage) {
+        CGSize mineVisiblePointSize = CGSizeZero;
         UIColor *sampledUnselectedColor = nil;
-        biliInspectIcon(homeImage, &homeTrimRect, &homeVisiblePointSize, &sampledUnselectedColor);
-        refWidthPt = biliClampMetric(homeVisiblePointSize.width, 24.0, 20.0, 26.0);
+        biliInspectIcon(mineImage, NULL, &mineVisiblePointSize, &sampledUnselectedColor);
+        msgTargetWidthPt = mineVisiblePointSize.width;
         if (sampledUnselectedColor) {
             unselectedColor = sampledUnselectedColor;
         }
     }
-    if (homeSelectedImage) {
+    if (mineSelectedImage) {
         UIColor *sampledSelectedColor = nil;
-        biliInspectIcon(homeSelectedImage, NULL, NULL, &sampledSelectedColor);
+        biliInspectIcon(mineSelectedImage, NULL, NULL, &sampledSelectedColor);
         if (sampledSelectedColor) {
             selectedColor = sampledSelectedColor;
         }
+    }
+    if (msgTargetWidthPt > 0.0) {
+        msgTargetWidthPt = MIN(msgTargetWidthPt, canvasPt.width);
     }
 
     UIImageSymbolConfiguration *envelopeConfiguration =
@@ -572,10 +581,10 @@ static void biliRebuildMatchedIcons(UITabBarController *tabBarController, UIImag
     UIImageSymbolConfiguration *searchConfiguration =
         [UIImageSymbolConfiguration configurationWithPointSize:22.0 weight:UIImageSymbolWeightMedium];
     UIImage *searchSource = [UIImage systemImageNamed:@"magnifyingglass" withConfiguration:searchConfiguration];
-    gMsgUnselectedIcon = biliRenderMatchedIcon(envelopeSource, unselectedColor, canvasPt, refWidthPt, scale);
-    gMsgSelectedIcon = biliRenderMatchedIcon(envelopeSource, selectedColor, canvasPt, refWidthPt, scale);
+    gMsgUnselectedIcon = biliRenderMatchedIcon(envelopeSource, unselectedColor, canvasPt, msgTargetWidthPt, scale);
+    gMsgSelectedIcon = biliRenderMatchedIcon(envelopeSource, selectedColor, canvasPt, msgTargetWidthPt, scale);
     gSearchUnselectedIcon = biliRenderMatchedIcon(searchSource, unselectedColor, canvasPt,
-                                                  refWidthPt * 0.92, scale);
+                                                  msgTargetWidthPt * 0.90, scale);
 }
 
 static void biliUpdateMessageTabImage(UITabBarController *tabBarController, BOOL selected) {
@@ -776,6 +785,8 @@ static void biliHookSetViewControllers(UITabBarController *tabBarController, SEL
         return;
     }
     gMainTabBarController = tabBarController;
+    UIViewController *mineController = categories[2].firstObject;
+    gMineVC = mineController;
 
     if (@available(iOS 18.0, *)) {
         SEL setTabsSelector = NSSelectorFromString(@"setTabs:");
@@ -787,7 +798,6 @@ static void biliHookSetViewControllers(UITabBarController *tabBarController, SEL
 
         UIViewController *homeController = categories[0].firstObject;
         UIViewController *dynamicController = categories[1].firstObject;
-        UIViewController *mineController = categories[2].firstObject;
         BOOL messageFallback = NO;
         UIViewController *messageController = biliMessageControllerForTabBar(tabBarController, homeController, &messageFallback);
 
