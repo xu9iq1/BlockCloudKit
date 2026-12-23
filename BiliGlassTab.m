@@ -362,8 +362,6 @@ static CGImageRef biliCreateNormalizedRGBA8Image(UIImage *image, uint8_t **outPi
         free(pixelData);
         return NULL;
     }
-    CGContextTranslateCTM(bitmapContext, 0.0, (CGFloat)height);
-    CGContextScaleCTM(bitmapContext, 1.0, -1.0);
     CGContextDrawImage(bitmapContext, CGRectMake(0.0, 0.0, (CGFloat)width, (CGFloat)height), image.CGImage);
     CGImageRef normalizedImage = CGBitmapContextCreateImage(bitmapContext);
     CGContextRelease(bitmapContext);
@@ -505,9 +503,9 @@ static UIImage *biliRenderMatchedIcon(UIImage *source, UIColor *tintColor, CGSiz
     format.opaque = NO;
     format.scale = scale;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:canvasPt format:format];
-    UIImage *croppedMask = [UIImage imageWithCGImage:croppedImage scale:1.0 orientation:UIImageOrientationUp];
+    UIImage *croppedImg = [UIImage imageWithCGImage:croppedImage scale:scale orientation:UIImageOrientationUp];
     UIImage *rendered = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        [croppedMask drawInRect:drawRect];
+        [croppedImg drawInRect:drawRect];
         [tintColor setFill];
         UIRectFillUsingBlendMode(drawRect, kCGBlendModeSourceIn);
     }];
